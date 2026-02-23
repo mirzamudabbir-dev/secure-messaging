@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Secure E2E Messaging</title>
+    <style>
+        :root {
+            --bg: #121212;
+            --surface: #1e1e1e;
+            --primary: #bb86fc;
+            --secondary: #03dac6;
+            --text: #ffffff;
+            --text-muted: #aaaaaa;
+            --border: #333333;
+        }
+
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: var(--bg);
+            color: var(--text);
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 600px;
+            background: var(--surface);
+            padding: 24px;
+            border-radius: 12px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+        }
+
+        h1,
+        h2 {
+            margin-top: 0;
+        }
+
+        input,
+        button {
+            width: 100%;
+            padding: 12px;
+            margin-bottom: 12px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            color: var(--text);
+            border-radius: 6px;
+            box-sizing: border-box;
+        }
+
+        button {
+            background: var(--primary);
+            color: #000;
+            font-weight: bold;
+            cursor: pointer;
+            transition: opacity 0.2s;
+            border: none;
+        }
+
+        button:hover {
+            opacity: 0.9;
+        }
+
+        .chat-box {
+            height: 300px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 12px;
+            overflow-y: auto;
+            margin-bottom: 12px;
+            background: var(--bg);
+        }
+
+        .message {
+            margin-bottom: 8px;
+            padding: 8px 12px;
+            border-radius: 6px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+        }
+
+        .self {
+            border-left: 4px solid var(--primary);
+        }
+
+        .other {
+            border-left: 4px solid var(--secondary);
+        }
+
+        pre {
+            color: var(--secondary);
+            font-size: 0.8em;
+            overflow-x: auto;
+            margin: 4px 0 0 0;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container" id="auth-section">
+        <h1>Secure Messaging</h1>
+        <p>Zero-Knowledge E2E Encrypted Chat</p>
+        <input type="text" id="username" placeholder="Choose a username..." />
+        <button id="btn-register">Generate Keys & Register</button>
+        <button id="btn-login"
+            style="background: var(--surface); color: var(--primary); border: 1px solid var(--primary);">Login
+            (Challenge-Response)</button>
+        <div id="auth-status" style="margin-top: 10px; color: var(--text-muted); font-size: 0.9em;"></div>
+    </div>
+
+    <div class="container" id="chat-section" style="display: none;">
+        <h2 id="chat-title">Chatting as </h2>
+        <div class="chat-box" id="chat-box"></div>
+        <input type="text" id="target-user" placeholder="Target Username" />
+        <input type="text" id="message-input" placeholder="Type a secret message..." />
+        <button id="btn-send">Encrypt & Send</button>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@stomp/stompjs@7.0.0/bundles/stomp.umd.min.js"></script>
+    <script>
+        const API_URL = "http://localhost/api/auth";
+        let state = {
+            username: "",
+            token: "",
+            keyPair: null,
+            stompClient: null
+        };
+
+        // UI Utils
+        const showStatus = (msg) => document.getElementById("auth-status").innerText = msg;
+        const arrayBufferToBase64 = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer)));
+        const base64ToArrayBuffer = (base64) => Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+
+        // Generate ECDSA P-256 KeyPair
+        async function generateKeyPair() {
+            return await crypto.subtle.generateKey(
+                { name: "ECDSA", namedCurve: "P-256" },
+                true,
+                ["sign", "verify"]
+            );
+        }
+
+        async function exportPublicKey(key) {
+            const exported = await crypto.subtle.exportKey("spki", key);
+            return arrayBufferToBase64(exported);
+        }
+
+        async function signChallenge(privateKey, challenge) {
+            const encoder = new TextEncoder();
+            const signature = await crypto.subtle.sign(
+                { name: "ECDSA", hash: { name: "SHA-256" } },
+                privateKey,
+                encoder.encode(challenge)
+            );
+            return arrayBufferToBase64(signature);
+        }
+
+        document.getElementById("btn-register").onclick = async () => {
+            const username = document.getElementById("username").value;
+            if (!username) return showStatus("Enter a username");
+
+            showStatus("Generating cryptographic keys...");
+            state.keyPair = await generateKeyPair();
+            const pubKeyBase64 = await exportPublicKey(state.keyPair.publicKey);
+
+            // Save private key locally securely (IndexDB in prod, memory here)
+            state.username = username;
+
+            try {
+                const res = await fetch(`${API_URL}/register`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, publicKey: pubKeyBase64 })
+                });
+                if (res.ok) {
+                    showStatus("Registered successfully! Now logging in...");
+                    document.getElementById("btn-login").click();
+                } else {
+                    showStatus("Registration failed: " + await res.text());
+                }
+            } catch (e) { showStatus("Error connecting to server"); }
+        };
+
+        document.getElementById("btn-login").onclick = async () => {
+            const username = document.getElementById("username").value;
+            if (!username) return showStatus("Enter a username");
+            state.username = username;
+
+            try {
+                // 1. Get Challenge
+                const chalRes = await fetch(`${API_URL}/challenge/${username}`);
+                if (!chalRes.ok) return showStatus("User not found on server.");
+                const chalData = await chalRes.json();
+
+                // 2. Sign Challenge (Assuming we just generated it in memory for POC)
+                if (!state.keyPair) return showStatus("Generate keys first by registering for this POC.");
+                const signature = await signChallenge(state.keyPair.privateKey, chalData.challenge);
+
+                // 3. Submit Signature
+                const loginRes = await fetch(`${API_URL}/login`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, signature })
+                });
+
+                if (loginRes.ok) {
+                    const loginData = await loginRes.json();
+                    state.token = loginData.token;
+                    showStatus("Logged in!");
+                    initChat();
+                } else {
+                    showStatus("Login failed: " + await loginRes.text());
+                }
+            } catch (e) { showStatus("Error connecting to server"); }
+        };
+
+        function initChat() {
+            document.getElementById("auth-section").style.display = "none";
+            document.getElementById("chat-section").style.display = "block";
+            document.getElementById("chat-title").innerText += state.username;
+
+            state.stompClient = new StompJs.Client({
+                brokerURL: "ws://localhost/ws",
+                connectHeaders: { Authorization: `Bearer ${state.token}` },
+                debug: function (str) { console.log(str); },
+                reconnectDelay: 5000,
+                heartbeatIncoming: 4000,
+                heartbeatOutgoing: 4000,
+            });
+
+            state.stompClient.onConnect = (frame) => {
+                console.log('Connected: ' + frame);
+                state.stompClient.subscribe(`/user/queue/messages`, (message) => {
+                    const msgObj = JSON.parse(message.body);
+                    displayMessage(msgObj.senderUsername, msgObj.ciphertext, false);
+                    // Send Ack
+                    state.stompClient.publish({ destination: "/app/chat.ack", body: msgObj.id });
+                });
+            };
+
+            state.stompClient.activate();
+        }
+
+        // Mock AES Encryption for POC (just Base64 reversing for visual effect)
+        // In full impl: ECDH deriveKey -> AES-GCM encrypt -> Send
+        function mockEncrypt(text) { return btoa(text); }
+        function mockDecrypt(cipher) { try { return atob(cipher); } catch { return cipher; } }
+
+        document.getElementById("btn-send").onclick = () => {
+            const target = document.getElementById("target-user").value;
+            const text = document.getElementById("message-input").value;
+            if (!target || !text) return;
+
+            const ciphertext = mockEncrypt(text);
+
+            const payload = {
+                senderUsername: state.username,
+                receiverUsername: target,
+                ciphertext: ciphertext
+            };
+
+            state.stompClient.publish({
+                destination: "/app/chat.send",
+                body: JSON.stringify(payload)
+            });
+
+            displayMessage(target, ciphertext + " (Decrypted: " + text + ")", true);
+            document.getElementById("message-input").value = "";
+        };
+
+        function displayMessage(user, content, isSelf) {
+            const box = document.getElementById("chat-box");
+            const div = document.createElement("div");
+            div.className = "message " + (isSelf ? "self" : "other");
+
+            let displayContent = !isSelf ? mockDecrypt(content) : content;
+            if (!isSelf) displayContent = "Decrypted: " + displayContent + "\n<pre>Raw: " + content + "</pre>";
+
+            div.innerHTML = `<strong>${isSelf ? 'To' : 'From'} ${user}</strong><br/>${displayContent}`;
+            box.appendChild(div);
+            box.scrollTop = box.scrollHeight;
+        }
+    </script>
+</body>
+
+</html>
